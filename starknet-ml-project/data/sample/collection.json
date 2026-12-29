@@ -1,0 +1,15 @@
+{
+  "nodes": [
+    "api.zan.top",
+    "starknet-rpc.publicnode.com"
+  ],
+  "collected_at": "2026-12-29 18:33:24 UTC",
+  "first_block": 20224346,
+  "last_block": 20275903,
+  "step": 43,
+  "blocks_read": 1200,
+  "transactions": 3535,
+  "first_block_time": "2026-12-28 18:22:22 UTC",
+  "last_block_time": "2026-12-29 18:25:53 UTC",
+  "hours_covered": 24.06
+}

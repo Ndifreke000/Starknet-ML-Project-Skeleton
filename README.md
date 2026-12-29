@@ -1,193 +1,101 @@
-# Starknet ML Project - Blockchain Transaction Anomaly Detection
+# Odd transaction finder for Starknet
 
-A machine learning pipeline that fetches Starknet blockchain data, processes transactions, trains an Isolation Forest model to detect anomalies, and visualizes the results. The system analyzes transaction patterns to identify unusual activity based on calldata length, transaction timing, and type.
+Reads transactions from Starknet, a public blockchain, and points to the ones that look least like the rest. It uses an Isolation Forest, a model that needs no labelled examples.
 
-## Overview
+![Flagged and other transactions](starknet-ml-project/data/sample/chart.png)
 
-This project implements a complete ML pipeline that:
-1. **Fetches** recent transaction data from Starknet blocks
-2. **Preprocesses** and engineers features from raw blockchain data
-3. **Trains** an Isolation Forest model to detect anomalous transactions
-4. **Visualizes** the detected anomalies
+## Result on the saved sample
 
-## Project Structure
+The sample holds 3,535 real transactions from 1,200 blocks, spread over 24 hours (28 to 29 December 2026).
 
-```
-starknet-ml-project/
-├── main.py              # Main pipeline orchestrator
-├── requirements.txt     # Python dependencies
-├── data/               # Data storage
-│   ├── raw.csv                # Raw transaction data
-│   ├── processed.csv          # Preprocessed data
-│   ├── processed_with_anomaly.csv  # Data with anomaly labels
-│   └── anomaly_scatter.png    # Visualization output
-├── models/             # Model storage
-│   └── if_model.pkl          # Trained Isolation Forest model
-├── notebooks/          # Jupyter notebooks (optional)
-└── src/               # Source code
-    ├── __init__.py           # Package initialization
-    ├── config.py             # Configuration (RPC URL)
-    ├── fetch_data.py         # Blockchain data fetching
-    ├── preprocess.py         # Data preprocessing
-    ├── train.py             # Model training
-    └── visualize.py         # Result visualization
-```
+- The model flagged 71 transactions, because it was told to flag the 2% that are easiest to separate. **The count is a choice, not a finding.** The usual automatic cutoff would flag 857, or 24%, which is too many to call unusual.
+- The model was fitted again with 10 other random seeds. 66 transactions were flagged every time and 14 only some of the time.
+- The most common main reasons were many calls packed into one transaction (30), a long signature (20) and high gas use (11).
+- The 71 flags come from 32 senders. One sender has 25 of them.
 
-## Installation
+The full [report](starknet-ml-project/data/sample/report.md) and the [list of flagged transactions](starknet-ml-project/data/sample/flagged.csv) give a reason for each one.
 
-1. **Clone the repository**
-   ```bash
-   git clone <repository-url>
-   cd starknet-ml-project
-   ```
+## What a flag means
 
-2. **Install dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
+The transaction was easy to separate from the others in the same sample. It does not mean fraud, an attack or a fault. Nobody has labelled these transactions, so this project cannot give an accuracy figure and does not claim one.
 
-   Dependencies include:
-   - `starknet-py`: Starknet Python SDK for blockchain interaction
-   - `pandas`: Data manipulation and analysis
-   - `scikit-learn`: Machine learning algorithms
-   - `matplotlib`: Data visualization
-   - `joblib`: Model serialization
+## Run it
 
-3. **Configure RPC endpoint**
-   Edit `src/config.py` to set your Starknet RPC URL:
-   ```python
-   RPC_URL = "your-starknet-rpc-url-here"
-   ```
+You need Python 3.12.
 
-## Usage
-
-### Run Complete Pipeline
 ```bash
-python main.py
+git clone https://github.com/Ndifreke000/Starknet-ML-Project-Skeleton.git
+cd Starknet-ML-Project-Skeleton/starknet-ml-project
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python main.py --saved
 ```
 
-This executes the full pipeline:
-1. Fetches the last 20 blocks of transaction data
-2. Preprocesses and engineers features
-3. Trains an Isolation Forest model
-4. Generates anomaly visualization
+| Command | What it does |
+|---|---|
+| `python main.py` | Reads about one day of new blocks, then writes the report and chart to `data/latest/` |
+| `python main.py --saved` | Repeats the result above from the saved sample, with no internet (about a minute) |
+| `python main.py --original` | Repeats the first run from August 2025, with no internet |
 
-### Run Individual Components
+Choose the blocks with `--start-block`, `--end-block`, `--step` and `--blocks`. Change how many are flagged with `--share`. For example, this reads 20 blocks in a row and flags 5%:
 
-**Fetch data only:**
 ```bash
-python -m src.fetch_data
+python main.py --start-block 1916052 --end-block 1916071 --step 1 --share 0.05
 ```
 
-**Preprocess data:**
+### The node
+
+No key is needed. The program uses two public nodes, PublicNode and ZAN, and moves to the other when one fails. Both answered on 29 December 2026. To use your own, set its address:
+
 ```bash
-python -m src.preprocess
+export STARKNET_RPC_URL="https://your-node.example"
 ```
 
-**Train model:**
+It must support `starknet_getBlockWithReceipts`. A run stops with an error if any block cannot be read, so a sample never has silent gaps.
+
+## How it works
+
+1. **Collect** (`src/fetch_data.py`). Reads one block in every 43, up to the newest, together with the receipts that say what each transaction did.
+2. **Features** (`src/preprocess.py`). Builds the numbers in the table below. A number that is the same for every transaction is dropped.
+3. **Model** (`src/train.py`). Fits 1,000 trees, checks the flags with 10 other seeds and works out the reasons.
+4. **Report** (`src/report.py`, `src/visualize.py`). Writes `report.md`, `flagged.csv` and `chart.png`.
+
+| Feature | Meaning |
+|---|---|
+| `calldata_len`, `inner_calls`, `signature_len` | Size of the request, how many calls it packs and how long its signature is |
+| `l2_gas`, `l1_data_gas`, `events`, `messages_to_l1` | What it used and wrote |
+| `tip`, `reverted` | Extra payment offered, and whether it failed |
+| `nonce`, `sender_txs` | How active the sender was before, and in this sample |
+| `type_share` | How common its type is in the sample |
+
+To find the reasons for a flag, the program sets one value at a time to the middle value of the sample. The value that makes the transaction look most ordinary again is the main reason. This explains the model, not the sender's intention.
+
+## The first run
+
+`data/original/` keeps the files from the first run: 521 transactions from 20 blocks in a row, on 29 August 2025. It flagged 74 with three features, and `--original` still gives the same 74. All 521 were checked against the chain on 29 December 2026 and are real. That run had these problems:
+
+- The blocks cover 86 seconds, so the "hour" feature was 14 for every row and added nothing.
+- It counted calldata as 0 for the two new accounts, which each had 3 items.
+- `processed.csv` writes `0x` in front of sender numbers that are not hexadecimal. The numbers in `raw.csv` are right.
+- The model file, `if_model.pkl`, is kept as a record. The program does not load it.
+
+## Limits
+
+- The sample is one day, and it skips 42 of every 43 blocks. Patterns between neighbouring blocks are not visible.
+- "Unusual" depends on the sample. The same transaction may look ordinary on another day.
+- One sender made 1,220 of the 3,535 transactions, so what looks normal here leans towards that sender.
+- The features describe size and activity. They do not say what a contract does.
+
+## Tests
+
+The tests use no network.
+
 ```bash
-python -m src.train
+pip install -r requirements-dev.txt
+pytest
 ```
-
-**Generate visualization:**
-```bash
-python -m src.visualize
-```
-
-## Pipeline Details
-
-### 1. Data Fetching (`src/fetch_data.py`)
-- Connects to Starknet RPC endpoint
-- Fetches recent blocks and their transactions
-- Extracts key features:
-  - Block number and timestamp
-  - Transaction hash and type
-  - Sender address
-  - Calldata length
-
-### 2. Data Preprocessing (`src/preprocess.py`)
-- Converts data types and handles missing values
-- Creates datetime features from timestamps
-- Encodes categorical transaction types
-- Extracts hour-of-day features
-- Ensures proper hexadecimal formatting for addresses
-
-### 3. Model Training (`src/train.py`)
-- Uses Isolation Forest algorithm for anomaly detection
-- Features used: calldata length, hour of day, transaction type
-- Automatically determines contamination rate
-- Saves trained model and labeled data
-
-### 4. Visualization (`src/visualize.py`)
-- Generates scatter plot of anomalies
-- X-axis: Calldata length
-- Y-axis: Block number
-- Color-coded by anomaly status (red = anomaly)
-
-## Output Files
-
-- `data/raw.csv`: Raw transaction data from Starknet
-- `data/processed.csv`: Cleaned and feature-engineered data
-- `data/processed_with_anomaly.csv`: Data with anomaly labels
-- `models/if_model.pkl`: Serialized Isolation Forest model
-- `data/anomaly_scatter.png`: Visualization of detected anomalies
-
-## Configuration
-
-Modify `src/config.py` to change the RPC endpoint:
-```python
-RPC_URL = "https://your-starknet-rpc-endpoint"
-```
-
-## Customization
-
-### Adjust Number of Blocks
-Edit `main.py` to change the number of blocks fetched:
-```python
-df = asyncio.run(fetch_blocks(50))  # Fetch 50 blocks instead of 20
-```
-
-### Modify Features
-Edit `src/train.py` to use different features:
-```python
-features = df[["calldata_len", "hour", "tx_type_code", "block_number"]].fillna(0)
-```
-
-### Change Model Parameters
-Adjust Isolation Forest parameters in `src/train.py`:
-```python
-model = IsolationForest(
-    n_estimators=100, 
-    contamination=0.1,  # Set specific contamination rate
-    random_state=42
-)
-```
-
-## Troubleshooting
-
-### RPC Connection Issues
-- Ensure your RPC endpoint is accessible
-- Check network connectivity
-- Verify the RPC URL in `src/config.py`
-
-### Dependency Issues
-```bash
-# Reinstall dependencies if needed
-pip install --upgrade -r requirements.txt
-```
-
-### Data Fetching Errors
-- The script includes error handling for failed block/tx fetches
-- Debug information is saved to `data/fetch_debug.json`
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests if applicable
-5. Submit a pull request
 
 ## License
 
-This project is open source and available under the [MIT License](LICENSE).
+MIT is the intended license. A `LICENSE` file has not been added yet.

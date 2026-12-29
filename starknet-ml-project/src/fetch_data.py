@@ -1,191 +1,167 @@
-# src/fetch_data.py
-import asyncio
+"""Read a range of Starknet blocks, with receipts, into one row per transaction."""
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pandas as pd
-from starknet_py.net.full_node_client import FullNodeClient
-from src.config import RPC_URL
+import requests
 
-OUT_CSV = Path("data/raw.csv")
-DEBUG_JSON = Path("data/fetch_debug.json")
+from src.config import rpc_urls
 
-
-def safe_getattr(obj, *names, default=None):
-    for name in names:
-        try:
-            val = getattr(obj, name, None)
-        except Exception:
-            val = None
-        if val is not None:
-            return val
-    # dict-like fallback
-    try:
-        if isinstance(obj, dict):
-            for name in names:
-                if name in obj and obj[name] is not None:
-                    return obj[name]
-    except Exception:
-        pass
-    return default
+BATCH = 10      # blocks asked for in one request
+TRIES = 5       # attempts per request, spread over all the nodes
 
 
-def _tx_hash_of(tx_obj, fallback):
-    h = safe_getattr(tx_obj, "hash", "tx_hash", "transaction_hash", default=None)
-    if h is not None:
-        return str(h)
-    # dict-like fallback
-    try:
-        if isinstance(tx_obj, dict):
-            for k in ("hash", "tx_hash", "transaction_hash"):
-                if k in tx_obj and tx_obj[k]:
-                    return str(tx_obj[k])
-    except Exception:
-        pass
-    return str(fallback) if fallback is not None else None
+class FetchError(RuntimeError):
+    pass
 
 
-def _sender_of(tx_obj):
-    s = safe_getattr(tx_obj, "sender_address", "from_address", "caller_address", default=None)
-    return str(s) if s is not None else None
-
-
-def _calldata_len(tx_obj):
-    val = safe_getattr(tx_obj, "calldata", "call_data", "data", default=None)
-    if val is None:
+def _int(value):
+    if value is None:
         return 0
-    # list-like calldata
-    if isinstance(val, (list, tuple)):
-        return len(val)
-    # hex / bytes fallback — estimate bytes
-    if isinstance(val, (str, bytes)):
-        try:
-            s = val.decode() if isinstance(val, bytes) else val
-            if s.startswith("0x"):
-                s = s[2:]
-            return max(0, len(s) // 2)
-        except Exception:
-            return len(val)
-    return 0
+    return int(value, 16) if isinstance(value, str) else int(value)
 
 
-async def fetch_blocks(n=10, sleep_between_tx=0.01):
-    client = FullNodeClient(node_url=RPC_URL)
+def _host(url):
+    """Only the host name: a private node address can carry a key in its path."""
+    return urlsplit(url).hostname or "unknown node"
 
-    try:
-        latest = await client.get_block("latest")
-    except Exception as e:
-        print("Failed to fetch latest block:", e)
-        return pd.DataFrame([])
 
-    rows = []
-    start = getattr(latest, "block_number", None)
+class Node:
+    """A small JSON-RPC client that retries and moves to the next node on failure."""
+
+    def __init__(self, urls=None, session=None, sleep=time.sleep):
+        self.urls = urls or rpc_urls()
+        self.session = session or requests.Session()
+        self.sleep = sleep
+        self.used = set()
+
+    def call(self, calls):
+        """calls: list of (method, params). Returns the results in the same order."""
+        payload = [{"jsonrpc": "2.0", "id": i, "method": m, "params": p}
+                   for i, (m, p) in enumerate(calls)]
+        problem = ""
+        for attempt in range(TRIES):
+            url = self.urls[attempt % len(self.urls)]
+            try:
+                response = self.session.post(url, json=payload, timeout=60)
+                if response.status_code != 200:
+                    raise ValueError(f"HTTP {response.status_code}")
+                answer = response.json()
+                if not isinstance(answer, list):
+                    raise ValueError(str(answer)[:200])
+                by_id = {item["id"]: item for item in answer}
+                results = []
+                for i in range(len(calls)):
+                    if "result" not in by_id.get(i, {}):
+                        raise ValueError(str(by_id.get(i, {}).get("error", "missing answer"))[:200])
+                    results.append(by_id[i]["result"])
+                self.used.add(_host(url))
+                return results
+            except requests.RequestException as error:
+                # The full message can hold the address, so only the kind is kept.
+                problem = f"{_host(url)}: {type(error).__name__}"
+            except (ValueError, KeyError, TypeError) as error:
+                problem = f"{_host(url)}: {error}"
+            if attempt < TRIES - 1:
+                self.sleep(min(2 ** attempt, 15))
+        raise FetchError(f"No answer after {TRIES} tries. Last problem: {problem}")
+
+
+def pick_blocks(newest, start=None, end=None, step=43, count=1200):
+    """The block numbers to read, oldest first. Without a start, count back from the end."""
+    if step < 1 or count < 1:
+        raise ValueError("step and count must be 1 or more")
+    end = newest if end is None else end
+    if end > newest:
+        raise ValueError(f"end block {end} is after the newest block {newest}")
     if start is None:
-        print("Latest block missing block_number; aborting.")
-        return pd.DataFrame([])
+        start = max(0, end - step * (count - 1))
+    if start < 0 or start > end:
+        raise ValueError("start block must be between 0 and the end block")
+    return list(range(start, end + 1, step))
 
-    end = max(0, start - n + 1)
-    debug_samples = []
 
-    for i in range(start, end - 1, -1):
-        try:
-            block = await client.get_block(block_number=i)
-        except Exception as e:
-            print(f"Error fetching block {i}: {e}")
-            continue
+def _inner_calls(tx):
+    """Accounts put the number of calls first in the calldata. 0 when it is not there."""
+    calldata = tx.get("calldata") or []
+    if tx.get("type") != "INVOKE" or not calldata:
+        return 0
+    first = _int(calldata[0])
+    return first if first <= len(calldata) else 0
 
-        txs_field = safe_getattr(block, "transactions", default=[])
-        tx_hashes_field = safe_getattr(block, "transaction_hashes", default=None)
 
-        # Case A: block.transactions holds full tx objects (your node's case)
-        if txs_field and not isinstance(txs_field[0], (str, bytes)):
-            for tx_obj in txs_field:
-                try:
-                    tx_hash = _tx_hash_of(tx_obj, fallback=None)
-                    tx_type = type(tx_obj).__name__
-                    sender = _sender_of(tx_obj)
-                    calldata_len = _calldata_len(tx_obj)
-                except Exception as e:
-                    tx_hash = None
-                    tx_type = None
-                    sender = None
-                    calldata_len = None
-                    print(f"Error extracting fields from tx object in block {i}: {e}")
+def block_rows(block):
+    """One dict per transaction in a starknet_getBlockWithReceipts answer."""
+    rows = []
+    for item in block["transactions"]:
+        tx, receipt = item["transaction"], item["receipt"]
+        gas = receipt.get("execution_resources", {})
+        fee = receipt.get("actual_fee", {})
+        rows.append({
+            "block_number": block["block_number"],
+            "block_timestamp": block["timestamp"],
+            "tx_hash": receipt["transaction_hash"],
+            "tx_type": f"{tx['type']}_V{_int(tx.get('version'))}",
+            # New accounts and messages from Ethereum have no sender, only a contract.
+            "sender": tx.get("sender_address") or receipt.get("contract_address")
+            or tx.get("contract_address"),
+            "nonce": _int(tx.get("nonce")),
+            "calldata_len": len(tx.get("calldata") or tx.get("constructor_calldata") or []),
+            "inner_calls": _inner_calls(tx),
+            "signature_len": len(tx.get("signature") or []),
+            "tip": _int(tx.get("tip")),
+            "fee": _int(fee.get("amount")),
+            "fee_unit": fee.get("unit"),
+            "l2_gas": _int(gas.get("l2_gas")),
+            "l1_data_gas": _int(gas.get("l1_data_gas")),
+            "events": len(receipt.get("events") or []),
+            "messages_to_l1": len(receipt.get("messages_sent") or []),
+            "reverted": int(receipt.get("execution_status") == "REVERTED"),
+        })
+    return rows
 
-                rows.append({
-                    "block_number": i,
-                    "block_timestamp": getattr(block, "timestamp", None),
-                    "tx_hash": tx_hash,
-                    "tx_type": tx_type,
-                    "sender": sender,
-                    "calldata_len": calldata_len,
-                })
-                if sleep_between_tx:
-                    await asyncio.sleep(sleep_between_tx)
 
-        # Case B: block.transactions is a list of hashes (strings) or node provided transaction_hashes
-        else:
-            tx_hashes = tx_hashes_field or txs_field or []
-            # normalize hash bytes -> str
-            tx_hashes = [h.decode() if isinstance(h, (bytes, bytearray)) else str(h) for h in tx_hashes]
-
-            if not tx_hashes:
-                debug_samples.append({
-                    "block_number": i,
-                    "transactions_field_type": type(txs_field).__name__,
-                    "transactions_repr": repr(txs_field)[:400],
-                })
-                print(f"No usable tx info in block {i}.")
-                continue
-
-            for tx_hash in tx_hashes:
-                try:
-                    tx = await client.get_transaction(tx_hash)
-                    tx_hash_final = _tx_hash_of(tx, tx_hash)
-                    tx_type = type(tx).__name__
-                    sender = _sender_of(tx)
-                    calldata_len = _calldata_len(tx)
-                except Exception as e:
-                    # best-effort: record the hash even if get_transaction failed
-                    tx_hash_final = tx_hash
-                    tx_type = None
-                    sender = None
-                    calldata_len = None
-                    print(f"Could not fetch tx {tx_hash} in block {i}: {e}")
-
-                rows.append({
-                    "block_number": i,
-                    "block_timestamp": getattr(block, "timestamp", None),
-                    "tx_hash": tx_hash_final,
-                    "tx_type": tx_type,
-                    "sender": sender,
-                    "calldata_len": calldata_len,
-                })
-                if sleep_between_tx:
-                    await asyncio.sleep(sleep_between_tx)
-
-    # write debug samples if any
-    if debug_samples:
-        try:
-            DEBUG_JSON.parent.mkdir(parents=True, exist_ok=True)
-            with DEBUG_JSON.open("w") as f:
-                json.dump({"samples": debug_samples, "timestamp": time.time()}, f, indent=2)
-            print(f"Wrote debug samples to {DEBUG_JSON}")
-        except Exception as e:
-            print("Failed to write debug JSON:", e)
-
+def fetch(out_dir: Path, start=None, end=None, step=43, count=1200, node=None):
+    """Collect the range and save raw.csv and collection.json. Fails if any block is missing."""
+    node = node or Node()
+    newest = node.call([("starknet_blockNumber", [])])[0]
+    numbers = pick_blocks(newest, start, end, step, count)
+    print(f"Reading {len(numbers)} blocks, {numbers[0]} to {numbers[-1]}, step {step}")
+    rows, times = [], []
+    for i in range(0, len(numbers), BATCH):
+        part = numbers[i:i + BATCH]
+        blocks = node.call([("starknet_getBlockWithReceipts", [{"block_number": n}]) for n in part])
+        for number, block in zip(part, blocks):
+            if block["block_number"] != number:
+                raise FetchError(f"Asked for block {number}, got {block['block_number']}")
+            times.append(block["timestamp"])
+            rows.extend(block_rows(block))
+        done = i + len(part)
+        if done % 100 == 0 or done == len(numbers):
+            print(f"  {done} of {len(numbers)} blocks, {len(rows)} transactions")
     if not rows:
-        return pd.DataFrame([])
+        raise FetchError("The blocks held no transactions")
+    df = pd.DataFrame(rows)
 
-    return pd.DataFrame(rows)
+    def utc(seconds):
+        return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-
-if __name__ == "__main__":
-    df = asyncio.run(fetch_blocks(20))
-    if not df.empty:
-        OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(OUT_CSV, index=False)
-        print(f"✅ Saved {len(df)} transactions to {OUT_CSV}")
-    else:
-        print("⚠️ No transactions fetched.")
+    info = {
+        "nodes": sorted(node.used),
+        "collected_at": utc(time.time()),
+        "first_block": numbers[0],
+        "last_block": numbers[-1],
+        "step": step,
+        "blocks_read": len(numbers),
+        "transactions": len(df),
+        "first_block_time": utc(min(times)),
+        "last_block_time": utc(max(times)),
+        "hours_covered": round((max(times) - min(times)) / 3600, 2),
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_dir / "raw.csv", index=False)
+    (out_dir / "collection.json").write_text(json.dumps(info, indent=2) + "\n")
+    return df

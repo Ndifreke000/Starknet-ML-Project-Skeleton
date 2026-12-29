@@ -1,5 +1,5 @@
-starknet-py
-pandas
-scikit-learn
-matplotlib
-joblib
+matplotlib>=3.8
+numpy>=1.26
+pandas>=2.2
+requests>=2.31
+scikit-learn>=1.5
