@@ -1,4 +1,4 @@
-# Starknet Outliers: finding odd transactions
+# Starknet Anomaly Detector
 
 Reads transactions from Starknet, a public blockchain, and points to the ones that look least like the rest. It uses an Isolation Forest, a model that needs no labelled examples.
 
@@ -24,8 +24,8 @@ The transaction was easy to separate from the others in the same sample. It does
 You need Python 3.12.
 
 ```bash
-git clone https://github.com/Ndifreke000/starknet-outliers.git
-cd starknet-outliers/starknet-ml-project
+git clone https://github.com/Ndifreke000/starknet-anomaly-detector.git
+cd starknet-anomaly-detector/starknet-ml-project
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
